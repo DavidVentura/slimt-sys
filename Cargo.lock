@@ -5,6 +5,7 @@ version = 4
 [[package]]
 name = "arm-simd"
 version = "0.1.0"
+source = "git+https://github.com/DavidVentura/arm-simd#e7eb9edfe3f5c70ff96c2b3ba795d3a4424c91df"
 dependencies = [
  "fearless_simd",
  "libc",
