@@ -257,7 +257,7 @@ mod aarch64 {
     use std::arch::asm;
     use std::array::from_fn;
 
-    use arm_simd::aarch64::{prefetch_read, runs_in_order};
+    use arm_simd::aarch64::{ExecutionModel, prefetch_read};
 
     use super::{Accumulate, INPUT_BLOCK, PREFETCH, multiply, tile_row};
 
@@ -362,7 +362,7 @@ mod aarch64 {
         // off when there are enough rows for the answer to matter.
         let rows = input.len() / width;
         unsafe {
-            if rows >= MIN_GROUP && runs_in_order() {
+            if rows >= MIN_GROUP && ExecutionModel::detect() == ExecutionModel::InOrder {
                 multiply_in_order(input, columns, width, out);
             } else {
                 multiply_out_of_order(input, columns, width, out);
