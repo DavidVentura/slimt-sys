@@ -1,24 +1,40 @@
-use std::ffi::{CStr, CString};
-use std::os::raw::{c_char, c_void};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+mod alignment;
+mod alternatives;
+mod decode;
+mod gemm;
+mod layers;
+mod model;
+mod model_file;
+mod ops;
+mod service;
+mod shortlist;
+mod spm;
+mod text;
+mod transformer;
+
+use alignment::{SoftAlignment, compose, hard_alignments};
+use alternatives::word_alternatives;
+use decode::{HarvestLimits, Hypothesis, Mode};
+use model::{Model, ModelPaths};
+use service::{Request, Service, TranslateError};
+use text::{Annotated, retokenize, tokenize};
+
+const MAX_SENTENCE_TOKENS: usize = 128;
+const DEFAULT_MAX_ALTERNATIVES: usize = 5;
+// Candidates harvested beyond the requested count, to leave the filters some
+// slack.
+const EXTRA_CANDIDATES: usize = 3;
 
 #[derive(Debug, Clone, Copy)]
-#[repr(C)]
 pub struct TokenAlignment {
     pub src_begin: usize,
     pub src_end: usize,
     pub tgt_begin: usize,
     pub tgt_end: usize,
-}
-
-#[repr(C)]
-struct CTranslation {
-    source: *mut c_char,
-    target: *mut c_char,
-    alignments: *mut TokenAlignment,
-    alignment_count: usize,
-    alternatives: *mut CWordAlternatives,
-    alternatives_count: usize,
 }
 
 pub struct TranslationWithAlignment {
@@ -71,116 +87,6 @@ impl Default for AlternativesOptions {
     }
 }
 
-#[repr(C)]
-struct CAlternative {
-    text: *mut c_char,
-    prob: f32,
-}
-
-#[repr(C)]
-struct CWordAlternatives {
-    tgt_begin: usize,
-    tgt_end: usize,
-    confidence: f32,
-    options: *mut CAlternative,
-    option_count: usize,
-}
-
-#[repr(C)]
-struct CTranslateOptions {
-    want_alignment: bool,
-    want_alternatives: bool,
-    max_alternatives: usize,
-    gate: f32,
-}
-
-/// Fired once per input sentence as it finishes, from a slimt worker thread
-/// (concurrently across inputs). `completed` is how many just finished — always
-/// 1 at the current per-Request granularity.
-type ProgressCb = unsafe extern "C" fn(user_data: *mut c_void, completed: usize);
-
-unsafe extern "C" {
-    fn slimt_service_new(workers: usize, cache_size: usize) -> *mut c_void;
-    fn slimt_service_delete(service_ptr: *mut c_void);
-
-    fn slimt_model_new(
-        model_path: *const c_char,
-        vocabulary_path: *const c_char,
-        shortlist_path: *const c_char,
-        ssplit_path: *const c_char,
-        encoder_layers: usize,
-        decoder_layers: usize,
-        feed_forward_depth: usize,
-        num_heads: usize,
-        target_vocabulary_path: *const c_char,
-    ) -> *mut c_void;
-    fn slimt_model_delete(model_ptr: *mut c_void);
-
-    fn slimt_service_translate(
-        service_ptr: *mut c_void,
-        model_ptr: *mut c_void,
-        inputs: *const *const c_char,
-        count: usize,
-        want_alignment: bool,
-        on_progress: Option<ProgressCb>,
-        user_data: *mut c_void,
-        cancel_flag: *const c_void,
-    ) -> *mut CTranslation;
-
-    fn slimt_service_translate_ex(
-        service_ptr: *mut c_void,
-        model_ptr: *mut c_void,
-        inputs: *const *const c_char,
-        count: usize,
-        opts: *const CTranslateOptions,
-        on_progress: Option<ProgressCb>,
-        user_data: *mut c_void,
-        cancel_flag: *const c_void,
-    ) -> *mut CTranslation;
-
-    fn slimt_service_steer(
-        service_ptr: *mut c_void,
-        model_ptr: *mut c_void,
-        sources: *const *const c_char,
-        prefixes: *const *const c_char,
-        count: usize,
-        opts: *const CTranslateOptions,
-        on_progress: Option<ProgressCb>,
-        user_data: *mut c_void,
-        cancel_flag: *const c_void,
-    ) -> *mut CTranslation;
-
-    fn slimt_service_pivot(
-        service_ptr: *mut c_void,
-        first_model_ptr: *mut c_void,
-        second_model_ptr: *mut c_void,
-        inputs: *const *const c_char,
-        count: usize,
-        want_alignment: bool,
-        on_progress: Option<ProgressCb>,
-        user_data: *mut c_void,
-        cancel_flag: *const c_void,
-    ) -> *mut CTranslation;
-
-    fn slimt_translations_delete(results: *mut CTranslation, count: usize);
-
-    fn slimt_last_error() -> *const c_char;
-}
-
-fn last_error() -> String {
-    let raw = unsafe { slimt_last_error() };
-    if raw.is_null() {
-        return "unknown error".to_string();
-    }
-    unsafe { CStr::from_ptr(raw) }
-        .to_string_lossy()
-        .into_owned()
-}
-
-fn path_to_cstring(path: &Path) -> CString {
-    CString::new(path.to_string_lossy().into_owned()).expect("path must not contain nul bytes")
-}
-
 /// Build a lookup table: byte_offset -> char_offset.
 fn byte_to_char_offsets(s: &str) -> Vec<usize> {
     let mut table = vec![0usize; s.len() + 1];
@@ -213,16 +119,7 @@ pub struct ModelArch {
 }
 
 pub struct TranslationModel {
-    ptr: *mut c_void,
-}
-
-unsafe impl Send for TranslationModel {}
-unsafe impl Sync for TranslationModel {}
-
-impl Drop for TranslationModel {
-    fn drop(&mut self) {
-        unsafe { slimt_model_delete(self.ptr) }
-    }
+    model: Arc<Model>,
 }
 
 impl TranslationModel {
@@ -258,48 +155,24 @@ impl TranslationModel {
         arch: ModelArch,
         target_vocabulary: Option<&Path>,
     ) -> Result<Self, String> {
-        let model_c = path_to_cstring(model);
-        let vocab_c = path_to_cstring(vocabulary);
-        let short_c = path_to_cstring(shortlist);
-        let ssplit_c = ssplit.map(path_to_cstring);
-        let tgt_vocab_c = target_vocabulary.map(path_to_cstring);
-        let ptr = unsafe {
-            slimt_model_new(
-                model_c.as_ptr(),
-                vocab_c.as_ptr(),
-                short_c.as_ptr(),
-                ssplit_c
-                    .as_ref()
-                    .map(|s| s.as_ptr())
-                    .unwrap_or(std::ptr::null()),
-                arch.encoder_layers,
-                arch.decoder_layers,
-                arch.feed_forward_depth,
-                arch.num_heads,
-                tgt_vocab_c
-                    .as_ref()
-                    .map(|s| s.as_ptr())
-                    .unwrap_or(std::ptr::null()),
-            )
+        let _ = ssplit;
+        let paths = ModelPaths {
+            model,
+            source_vocabulary: vocabulary,
+            target_vocabulary,
+            // An empty path selects decoding over the whole vocabulary.
+            shortlist: Some(shortlist).filter(|path| !path.as_os_str().is_empty()),
         };
-        if ptr.is_null() {
-            return Err(format!("Failed to create slimt model: {}", last_error()));
-        }
-        Ok(Self { ptr })
+        Model::load(&paths, arch)
+            .map(|model| Self {
+                model: Arc::new(model),
+            })
+            .map_err(|error| format!("Failed to create slimt model: {error}"))
     }
 }
 
 pub struct BlockingService {
-    ptr: *mut c_void,
-}
-
-unsafe impl Send for BlockingService {}
-unsafe impl Sync for BlockingService {}
-
-impl Drop for BlockingService {
-    fn drop(&mut self) {
-        unsafe { slimt_service_delete(self.ptr) }
-    }
+    service: Service,
 }
 
 impl BlockingService {
@@ -308,86 +181,44 @@ impl BlockingService {
     }
 
     pub fn with_workers(workers: usize, cache_size: usize) -> Self {
-        let ptr = unsafe { slimt_service_new(workers, cache_size) };
-        assert!(
-            !ptr.is_null(),
-            "Failed to create slimt service: {}",
-            last_error()
-        );
-        Self { ptr }
+        Self {
+            service: Service::new(workers, cache_size),
+        }
     }
 
     pub fn translate(&self, model: &TranslationModel, inputs: &[&str]) -> Vec<String> {
-        let (c_inputs, ptrs) = prepare_inputs(inputs);
-        if ptrs.is_empty() {
-            return Vec::new();
-        }
-        let raw = unsafe {
-            slimt_service_translate(
-                self.ptr,
-                model.ptr,
-                ptrs.as_ptr(),
-                ptrs.len(),
-                false,
-                None,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            )
-        };
-        let out = collect(raw, ptrs.len(), false);
-        drop(c_inputs);
-        out.into_iter().map(|r| r.target).collect()
+        self.translate_all(model, inputs, &AtomicBool::new(false), |_| {})
+            .unwrap_or_else(|error| panic!("slimt translation failed: {error}"))
+            .into_iter()
+            .map(|translation| translation.target.text)
+            .collect()
     }
 
     /// Translate `inputs` in a single batch (so the batcher can pack across all
     /// of them) while reporting progress and honoring cancellation.
     ///
-    /// `on_progress` is called from slimt worker threads — concurrently — once
-    /// per input as it finishes, with the number that just completed. It must
-    /// be cheap and non-blocking (e.g. bump an atomic); blocking work there
-    /// serializes the worker pool.
+    /// `on_progress` is called on the calling thread once per input as it
+    /// finishes, with the length in bytes of the input that just completed.
     ///
-    /// `cancel` is polled by the worker threads. Setting it to `true` (from any
-    /// thread) makes the workers abort pending batches instead of translating
-    /// them, so the call returns within ~one batch per worker. Returns `None`
+    /// `cancel` is checked between batches. Setting it to `true` (from any
+    /// thread) withdraws the pending batches instead of translating them, so
+    /// the call returns within ~one batch. Returns `None`
     /// when the run was cancelled (partial output is discarded), `Some` with
     /// one translation per input otherwise. Pass a fresh `false` flag per call.
     pub fn translate_with_progress<F: Fn(usize) + Sync>(
         &self,
         model: &TranslationModel,
         inputs: &[&str],
-        cancel: &std::sync::atomic::AtomicBool,
+        cancel: &AtomicBool,
         on_progress: F,
     ) -> Option<Vec<String>> {
-        let (c_inputs, ptrs) = prepare_inputs(inputs);
-        if ptrs.is_empty() {
-            return Some(Vec::new());
-        }
-        unsafe extern "C" fn trampoline<F: Fn(usize)>(user_data: *mut c_void, completed: usize) {
-            let f = unsafe { &*(user_data as *const F) };
-            f(completed);
-        }
-        let raw = unsafe {
-            slimt_service_translate(
-                self.ptr,
-                model.ptr,
-                ptrs.as_ptr(),
-                ptrs.len(),
-                false,
-                Some(trampoline::<F>),
-                &on_progress as *const F as *mut c_void,
-                cancel as *const std::sync::atomic::AtomicBool as *const c_void,
-            )
-        };
-        drop(c_inputs);
-        if raw.is_null() {
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                return None;
-            }
-            panic!("slimt translation failed: {}", last_error());
-        }
-        let out = collect(raw, ptrs.len(), false);
-        Some(out.into_iter().map(|r| r.target).collect())
+        let translations = self.translate_all(model, inputs, cancel, on_progress);
+        Some(
+            unless_cancelled(translations)?
+                .into_iter()
+                .map(|translation| translation.target.text)
+                .collect(),
+        )
     }
 
     /// Alignment-bearing counterpart of [`Self::translate_with_progress`]: one
@@ -396,37 +227,16 @@ impl BlockingService {
         &self,
         model: &TranslationModel,
         inputs: &[&str],
-        cancel: &std::sync::atomic::AtomicBool,
+        cancel: &AtomicBool,
         on_progress: F,
     ) -> Option<Vec<TranslationWithAlignment>> {
-        let (c_inputs, ptrs) = prepare_inputs(inputs);
-        if ptrs.is_empty() {
-            return Some(Vec::new());
-        }
-        unsafe extern "C" fn trampoline<F: Fn(usize)>(user_data: *mut c_void, completed: usize) {
-            let f = unsafe { &*(user_data as *const F) };
-            f(completed);
-        }
-        let raw = unsafe {
-            slimt_service_translate(
-                self.ptr,
-                model.ptr,
-                ptrs.as_ptr(),
-                ptrs.len(),
-                true,
-                Some(trampoline::<F>),
-                &on_progress as *const F as *mut c_void,
-                cancel as *const std::sync::atomic::AtomicBool as *const c_void,
-            )
-        };
-        drop(c_inputs);
-        if raw.is_null() {
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                return None;
-            }
-            panic!("slimt translation failed: {}", last_error());
-        }
-        Some(collect(raw, ptrs.len(), true))
+        let translations = self.translate_all(model, inputs, cancel, on_progress);
+        Some(
+            unless_cancelled(translations)?
+                .into_iter()
+                .map(Translation::with_alignment)
+                .collect(),
+        )
     }
 
     pub fn translate_with_alignment(
@@ -434,25 +244,11 @@ impl BlockingService {
         model: &TranslationModel,
         inputs: &[&str],
     ) -> Vec<TranslationWithAlignment> {
-        let (c_inputs, ptrs) = prepare_inputs(inputs);
-        if ptrs.is_empty() {
-            return Vec::new();
-        }
-        let raw = unsafe {
-            slimt_service_translate(
-                self.ptr,
-                model.ptr,
-                ptrs.as_ptr(),
-                ptrs.len(),
-                true,
-                None,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            )
-        };
-        let out = collect(raw, ptrs.len(), true);
-        drop(c_inputs);
-        out
+        self.translate_all(model, inputs, &AtomicBool::new(false), |_| {})
+            .unwrap_or_else(|error| panic!("slimt translation failed: {error}"))
+            .into_iter()
+            .map(Translation::with_alignment)
+            .collect()
     }
 
     /// Translate and, for each low-confidence target word, surface the
@@ -466,31 +262,7 @@ impl BlockingService {
         inputs: &[&str],
         opts: AlternativesOptions,
     ) -> Vec<TranslationWithAlternatives> {
-        let (c_inputs, ptrs) = prepare_inputs(inputs);
-        if ptrs.is_empty() {
-            return Vec::new();
-        }
-        let c_opts = CTranslateOptions {
-            want_alignment: true,
-            want_alternatives: true,
-            max_alternatives: opts.max_alternatives,
-            gate: opts.gate,
-        };
-        let raw = unsafe {
-            slimt_service_translate_ex(
-                self.ptr,
-                model.ptr,
-                ptrs.as_ptr(),
-                ptrs.len(),
-                &c_opts,
-                None,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            )
-        };
-        let out = collect_ex(raw, ptrs.len());
-        drop(c_inputs);
-        out
+        self.harvest(model, inputs, "", opts)
     }
 
     /// Re-translate `source` with `target_prefix` forced as the start of the
@@ -504,32 +276,9 @@ impl BlockingService {
         target_prefix: &str,
         opts: AlternativesOptions,
     ) -> TranslationWithAlternatives {
-        let c_source = CString::new(source).expect("source contains nul");
-        let c_prefix = CString::new(target_prefix).expect("prefix contains nul");
-        let src_ptrs = [c_source.as_ptr()];
-        let pfx_ptrs = [c_prefix.as_ptr()];
-        let c_opts = CTranslateOptions {
-            want_alignment: true,
-            want_alternatives: true,
-            max_alternatives: opts.max_alternatives,
-            gate: opts.gate,
-        };
-        let raw = unsafe {
-            slimt_service_steer(
-                self.ptr,
-                model.ptr,
-                src_ptrs.as_ptr(),
-                pfx_ptrs.as_ptr(),
-                1,
-                &c_opts,
-                None,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            )
-        };
-        let mut out = collect_ex(raw, 1);
-        drop((c_source, c_prefix));
-        out.pop().expect("steer returned no result")
+        self.harvest(model, &[source], target_prefix, opts)
+            .pop()
+            .expect("one translation per input")
     }
 
     pub fn pivot(
@@ -538,69 +287,31 @@ impl BlockingService {
         second: &TranslationModel,
         inputs: &[&str],
     ) -> Vec<String> {
-        let (c_inputs, ptrs) = prepare_inputs(inputs);
-        if ptrs.is_empty() {
-            return Vec::new();
-        }
-        let raw = unsafe {
-            slimt_service_pivot(
-                self.ptr,
-                first.ptr,
-                second.ptr,
-                ptrs.as_ptr(),
-                ptrs.len(),
-                false,
-                None,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            )
-        };
-        let out = collect(raw, ptrs.len(), false);
-        drop(c_inputs);
-        out.into_iter().map(|r| r.target).collect()
+        self.pivot_all(first, second, inputs, &AtomicBool::new(false), |_| {})
+            .unwrap_or_else(|error| panic!("slimt translation failed: {error}"))
+            .into_iter()
+            .map(|pivoted| pivoted.second.target.text)
+            .collect()
     }
 
     /// Cancellable, progress-reporting [`Self::pivot`]. `on_progress` fires once
-    /// per input as its two-leg pivot completes, from a worker thread; `cancel`
+    /// per input as its two-leg pivot completes, on the calling thread; `cancel`
     /// aborts both legs within ~one batch. Returns `None` on cancel.
     pub fn pivot_with_progress<F: Fn(usize) + Sync>(
         &self,
         first: &TranslationModel,
         second: &TranslationModel,
         inputs: &[&str],
-        cancel: &std::sync::atomic::AtomicBool,
+        cancel: &AtomicBool,
         on_progress: F,
     ) -> Option<Vec<String>> {
-        let (c_inputs, ptrs) = prepare_inputs(inputs);
-        if ptrs.is_empty() {
-            return Some(Vec::new());
-        }
-        unsafe extern "C" fn trampoline<F: Fn(usize)>(user_data: *mut c_void, completed: usize) {
-            let f = unsafe { &*(user_data as *const F) };
-            f(completed);
-        }
-        let raw = unsafe {
-            slimt_service_pivot(
-                self.ptr,
-                first.ptr,
-                second.ptr,
-                ptrs.as_ptr(),
-                ptrs.len(),
-                false,
-                Some(trampoline::<F>),
-                &on_progress as *const F as *mut c_void,
-                cancel as *const std::sync::atomic::AtomicBool as *const c_void,
-            )
-        };
-        drop(c_inputs);
-        if raw.is_null() {
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                return None;
-            }
-            panic!("slimt pivot failed: {}", last_error());
-        }
-        let out = collect(raw, ptrs.len(), false);
-        Some(out.into_iter().map(|r| r.target).collect())
+        let pivoted = self.pivot_all(first, second, inputs, cancel, on_progress);
+        Some(
+            unless_cancelled(pivoted)?
+                .into_iter()
+                .map(|pivoted| pivoted.second.target.text)
+                .collect(),
+        )
     }
 
     pub fn pivot_with_alignment(
@@ -609,26 +320,11 @@ impl BlockingService {
         second: &TranslationModel,
         inputs: &[&str],
     ) -> Vec<TranslationWithAlignment> {
-        let (c_inputs, ptrs) = prepare_inputs(inputs);
-        if ptrs.is_empty() {
-            return Vec::new();
-        }
-        let raw = unsafe {
-            slimt_service_pivot(
-                self.ptr,
-                first.ptr,
-                second.ptr,
-                ptrs.as_ptr(),
-                ptrs.len(),
-                true,
-                None,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            )
-        };
-        let out = collect(raw, ptrs.len(), true);
-        drop(c_inputs);
-        out
+        self.pivot_all(first, second, inputs, &AtomicBool::new(false), |_| {})
+            .unwrap_or_else(|error| panic!("slimt translation failed: {error}"))
+            .into_iter()
+            .map(Pivoted::with_alignment)
+            .collect()
     }
 
     /// Cancellable, progress-reporting [`Self::pivot_with_alignment`].
@@ -637,163 +333,260 @@ impl BlockingService {
         first: &TranslationModel,
         second: &TranslationModel,
         inputs: &[&str],
-        cancel: &std::sync::atomic::AtomicBool,
+        cancel: &AtomicBool,
         on_progress: F,
     ) -> Option<Vec<TranslationWithAlignment>> {
-        let (c_inputs, ptrs) = prepare_inputs(inputs);
-        if ptrs.is_empty() {
-            return Some(Vec::new());
-        }
-        unsafe extern "C" fn trampoline<F: Fn(usize)>(user_data: *mut c_void, completed: usize) {
-            let f = unsafe { &*(user_data as *const F) };
-            f(completed);
-        }
-        let raw = unsafe {
-            slimt_service_pivot(
-                self.ptr,
-                first.ptr,
-                second.ptr,
-                ptrs.as_ptr(),
-                ptrs.len(),
-                true,
-                Some(trampoline::<F>),
-                &on_progress as *const F as *mut c_void,
-                cancel as *const std::sync::atomic::AtomicBool as *const c_void,
-            )
-        };
-        drop(c_inputs);
-        if raw.is_null() {
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                return None;
-            }
-            panic!("slimt pivot failed: {}", last_error());
-        }
-        Some(collect(raw, ptrs.len(), true))
+        let pivoted = self.pivot_all(first, second, inputs, cancel, on_progress);
+        Some(
+            unless_cancelled(pivoted)?
+                .into_iter()
+                .map(Pivoted::with_alignment)
+                .collect(),
+        )
     }
-}
 
-fn prepare_inputs(inputs: &[&str]) -> (Vec<CString>, Vec<*const c_char>) {
-    let c_inputs: Vec<CString> = inputs
-        .iter()
-        .map(|s| CString::new(*s).expect("input contains nul"))
-        .collect();
-    let ptrs: Vec<*const c_char> = c_inputs.iter().map(|s| s.as_ptr()).collect();
-    (c_inputs, ptrs)
-}
-
-fn collect(
-    raw: *mut CTranslation,
-    count: usize,
-    want_alignment: bool,
-) -> Vec<TranslationWithAlignment> {
-    assert!(!raw.is_null(), "slimt translation failed: {}", last_error());
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let c_result = unsafe { &*raw.add(i) };
-        let source = unsafe { CStr::from_ptr(c_result.source) }
-            .to_string_lossy()
-            .into_owned();
-        let target = unsafe { CStr::from_ptr(c_result.target) }
-            .to_string_lossy()
-            .into_owned();
-
-        let alignments = if want_alignment && c_result.alignment_count > 0 {
-            let byte_alignments = unsafe {
-                std::slice::from_raw_parts(c_result.alignments, c_result.alignment_count)
-            };
-            let src_offsets = byte_to_char_offsets(&source);
-            let tgt_offsets = byte_to_char_offsets(&target);
-            byte_alignments
-                .iter()
-                .map(|a| TokenAlignment {
-                    src_begin: src_offsets[a.src_begin],
-                    src_end: src_offsets[a.src_end],
-                    tgt_begin: tgt_offsets[a.tgt_begin],
-                    tgt_end: tgt_offsets[a.tgt_end],
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        out.push(TranslationWithAlignment {
-            source,
-            target,
-            alignments,
-        });
+    fn translate_all(
+        &self,
+        model: &TranslationModel,
+        inputs: &[&str],
+        cancel: &AtomicBool,
+        on_progress: impl Fn(usize),
+    ) -> Result<Vec<Translation>, TranslateError> {
+        self.translate_in_mode(model, inputs, Mode::Robust, cancel, on_progress)
     }
-    unsafe { slimt_translations_delete(raw, count) };
-    out
-}
 
-fn collect_ex(raw: *mut CTranslation, count: usize) -> Vec<TranslationWithAlternatives> {
-    assert!(!raw.is_null(), "slimt translation failed: {}", last_error());
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let c_result = unsafe { &*raw.add(i) };
-        let source = unsafe { CStr::from_ptr(c_result.source) }
-            .to_string_lossy()
-            .into_owned();
-        let target = unsafe { CStr::from_ptr(c_result.target) }
-            .to_string_lossy()
-            .into_owned();
-        let src_offsets = byte_to_char_offsets(&source);
-        let tgt_offsets = byte_to_char_offsets(&target);
+    fn translate_in_mode(
+        &self,
+        model: &TranslationModel,
+        inputs: &[&str],
+        mode: Mode,
+        cancel: &AtomicBool,
+        on_progress: impl Fn(usize),
+    ) -> Result<Vec<Translation>, TranslateError> {
+        let model = &model.model;
+        let mode = Arc::new(mode);
+        let (mut sources, requests): (Vec<_>, Vec<_>) = inputs
+            .iter()
+            .map(|input| tokenize(model.source(), input, MAX_SENTENCE_TOKENS))
+            .map(|tokenized| {
+                let request = Request {
+                    segments: tokenized.segments,
+                    mode: mode.clone(),
+                };
+                (Some(tokenized.source), request)
+            })
+            .unzip();
+        let mut translations: Vec<Option<Translation>> = inputs.iter().map(|_| None).collect();
+        let mut call = self.service.call(cancel);
+        call.submit(model, requests);
+        while let Some((i, hypotheses)) = call.next()? {
+            let source = sources[i].take().expect("a request completes once");
+            translations[i] = Some(Translation::new(model, source, hypotheses));
+            on_progress(inputs[i].len());
+        }
+        Ok(all_completed(translations))
+    }
 
-        let alignments = if c_result.alignment_count > 0 {
-            let byte_alignments = unsafe {
-                std::slice::from_raw_parts(c_result.alignments, c_result.alignment_count)
-            };
-            byte_alignments
-                .iter()
-                .map(|a| TokenAlignment {
-                    src_begin: src_offsets[a.src_begin],
-                    src_end: src_offsets[a.src_end],
-                    tgt_begin: tgt_offsets[a.tgt_begin],
-                    tgt_end: tgt_offsets[a.tgt_end],
-                })
-                .collect()
-        } else {
-            Vec::new()
+    fn harvest(
+        &self,
+        model: &TranslationModel,
+        inputs: &[&str],
+        prefix: &str,
+        opts: AlternativesOptions,
+    ) -> Vec<TranslationWithAlternatives> {
+        let opts = AlternativesOptions {
+            max_alternatives: if opts.max_alternatives == 0 {
+                DEFAULT_MAX_ALTERNATIVES
+            } else {
+                opts.max_alternatives
+            },
+            ..opts
         };
-
-        let alternatives = if c_result.alternatives_count > 0 {
-            let words = unsafe {
-                std::slice::from_raw_parts(c_result.alternatives, c_result.alternatives_count)
-            };
-            words
-                .iter()
-                .map(|w| {
-                    let options = unsafe {
-                        std::slice::from_raw_parts(w.options, w.option_count)
-                    }
+        let target = model.model.target();
+        let mode = Mode::Harvest {
+            limits: HarvestLimits {
+                max_alternatives: opts.max_alternatives + EXTRA_CANDIDATES,
+                min_probability: opts.gate,
+            },
+            prefix: target.encode(prefix).iter().map(|t| t.id).collect(),
+        };
+        self.translate_in_mode(model, inputs, mode, &AtomicBool::new(false), |_| {})
+            .unwrap_or_else(|error| panic!("slimt translation failed: {error}"))
+            .into_iter()
+            .map(|translation| {
+                let candidates: Vec<_> = translation
+                    .hypotheses
                     .iter()
-                    .map(|o| Alternative {
-                        text: unsafe { CStr::from_ptr(o.text) }
-                            .to_string_lossy()
-                            .into_owned(),
-                        prob: o.prob,
-                    })
+                    .map(|hypothesis| &hypothesis.alternatives[..])
                     .collect();
-                    WordAlternatives {
-                        tgt_begin: tgt_offsets[w.tgt_begin],
-                        tgt_end: tgt_offsets[w.tgt_end],
-                        confidence: w.confidence,
-                        options,
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+                let words = word_alternatives(&translation.target, &candidates, target, opts);
+                let offsets = byte_to_char_offsets(&translation.target.text);
+                let aligned = translation.with_alignment();
+                TranslationWithAlternatives {
+                    source: aligned.source,
+                    target: aligned.target,
+                    alignments: aligned.alignments,
+                    alternatives: words
+                        .into_iter()
+                        .map(|word| WordAlternatives {
+                            tgt_begin: offsets[word.tgt_begin],
+                            tgt_end: offsets[word.tgt_end],
+                            ..word
+                        })
+                        .collect(),
+                }
+            })
+            .collect()
+    }
 
-        out.push(TranslationWithAlternatives {
+    fn pivot_all(
+        &self,
+        first: &TranslationModel,
+        second: &TranslationModel,
+        inputs: &[&str],
+        cancel: &AtomicBool,
+        on_progress: impl Fn(usize),
+    ) -> Result<Vec<Pivoted>, TranslateError> {
+        enum Leg {
+            First {
+                input: usize,
+                source: Annotated,
+            },
+            Second {
+                input: usize,
+                first: Translation,
+                source: Annotated,
+            },
+        }
+        let mode = Arc::new(Mode::Robust);
+        // Requests are numbered as they are submitted, so each one's leg sits
+        // at its own number.
+        let (mut legs, requests): (Vec<_>, Vec<_>) = inputs
+            .iter()
+            .enumerate()
+            .map(|(input, text)| {
+                let tokenized = tokenize(first.model.source(), text, MAX_SENTENCE_TOKENS);
+                let request = Request {
+                    segments: tokenized.segments,
+                    mode: mode.clone(),
+                };
+                let source = tokenized.source;
+                (Some(Leg::First { input, source }), request)
+            })
+            .unzip();
+        let mut pivoted: Vec<Option<Pivoted>> = inputs.iter().map(|_| None).collect();
+        let mut call = self.service.call(cancel);
+        call.submit(&first.model, requests);
+        while let Some((i, hypotheses)) = call.next()? {
+            match legs[i].take().expect("a request completes once") {
+                Leg::First { input, source } => {
+                    let first = Translation::new(&first.model, source, hypotheses);
+                    let tokenized = retokenize(second.model.source(), &first.target);
+                    legs.push(Some(Leg::Second {
+                        input,
+                        first,
+                        source: tokenized.source,
+                    }));
+                    call.submit(
+                        &second.model,
+                        [Request {
+                            segments: tokenized.segments,
+                            mode: mode.clone(),
+                        }],
+                    );
+                }
+                Leg::Second {
+                    input,
+                    first,
+                    source,
+                } => {
+                    let second = Translation::new(&second.model, source, hypotheses);
+                    pivoted[input] = Some(Pivoted { first, second });
+                    on_progress(1);
+                }
+            }
+        }
+        Ok(all_completed(pivoted))
+    }
+}
+
+fn all_completed<T>(results: Vec<Option<T>>) -> Vec<T> {
+    results
+        .into_iter()
+        .map(|result| result.expect("every request completed"))
+        .collect()
+}
+
+fn unless_cancelled<T>(result: Result<T, TranslateError>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(TranslateError::Cancelled) => None,
+        Err(error) => panic!("slimt translation failed: {error}"),
+    }
+}
+
+struct Translation {
+    source: Annotated,
+    target: Annotated,
+    hypotheses: Vec<Arc<Hypothesis>>,
+}
+
+impl Translation {
+    fn new(model: &Model, source: Annotated, hypotheses: Vec<Arc<Hypothesis>>) -> Self {
+        let target = source.translated(model.target(), hypotheses.iter().map(|h| &h.tokens[..]));
+        Self {
             source,
             target,
-            alignments,
-            alternatives,
-        });
+            hypotheses,
+        }
     }
-    unsafe { slimt_translations_delete(raw, count) };
-    out
+
+    fn with_alignment(self) -> TranslationWithAlignment {
+        let soft: Vec<SoftAlignment> = self
+            .hypotheses
+            .iter()
+            .map(|hypothesis| hypothesis.alignment.clone())
+            .collect();
+        align(self.source, self.target, &soft)
+    }
+}
+
+struct Pivoted {
+    first: Translation,
+    second: Translation,
+}
+
+impl Pivoted {
+    fn with_alignment(self) -> TranslationWithAlignment {
+        let Self { first, second } = self;
+        let soft: Vec<SoftAlignment> = first
+            .hypotheses
+            .iter()
+            .zip(&second.hypotheses)
+            .zip(first.target.sentences.iter().zip(&second.source.sentences))
+            .map(|((first, second), (pivot_out, pivot_in))| {
+                compose(&first.alignment, pivot_out, pivot_in, &second.alignment)
+            })
+            .collect();
+        align(first.source, second.target, &soft)
+    }
+}
+
+fn align(source: Annotated, target: Annotated, soft: &[SoftAlignment]) -> TranslationWithAlignment {
+    let source_offsets = byte_to_char_offsets(&source.text);
+    let target_offsets = byte_to_char_offsets(&target.text);
+    let alignments = hard_alignments(&source, &target, soft)
+        .into_iter()
+        .map(|a| TokenAlignment {
+            src_begin: source_offsets[a.src_begin],
+            src_end: source_offsets[a.src_end],
+            tgt_begin: target_offsets[a.tgt_begin],
+            tgt_end: target_offsets[a.tgt_end],
+        })
+        .collect();
+    TranslationWithAlignment {
+        source: source.text,
+        target: target.text,
+        alignments,
+    }
 }

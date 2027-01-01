@@ -1,38 +1,21 @@
 use std::env;
-use std::fs;
 use std::path::PathBuf;
 
-/// Set `SLIMT_SOURCE_DIR` to point at a sibling working copy when iterating on slimt itself
-fn slimt_source_dir() -> PathBuf {
-    if let Ok(dir) = env::var("SLIMT_SOURCE_DIR") {
-        return PathBuf::from(dir);
-    }
-    let cargo_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let vendored = cargo_manifest.join("vendor/slimt");
+fn ruy_source_dir() -> PathBuf {
+    let ruy = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vendor/slimt/3rd-party/ruy");
     assert!(
-        vendored.join("CMakeLists.txt").exists(),
-        "slimt source not found at {} — run `git submodule update --init --recursive`, or set SLIMT_SOURCE_DIR to a checkout you want to build against",
-        vendored.display(),
+        ruy.join("CMakeLists.txt").exists(),
+        "ruy source not found at {} — run `git submodule update --init --recursive`",
+        ruy.display(),
     );
-    vendored
+    ruy
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=bindings/slimt_wrapper.cpp");
+    println!("cargo:rerun-if-changed=bindings/ruy_shim.cpp");
     println!("cargo:rerun-if-changed=bindings/CMakeLists.txt");
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-env-changed=SLIMT_SOURCE_DIR");
     println!("cargo:rerun-if-env-changed=SLIMT_ENABLE_LTO");
-
-    // Re-run when the upstream slimt sources change so local edits are picked
-    // up without manually wiping the cargo cache.
-    if let Ok(entries) = fs::read_dir(slimt_source_dir().join("slimt")) {
-        for entry in entries.filter_map(Result::ok) {
-            if let Some(p) = entry.path().to_str() {
-                println!("cargo:rerun-if-changed={p}");
-            }
-        }
-    }
 
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
@@ -40,14 +23,6 @@ fn main() {
     let host = env::var("HOST").unwrap();
     let is_android = target_os == "android";
     let is_x86 = target_arch == "x86_64" || target_arch == "x86";
-
-    let slimt_dir = slimt_source_dir();
-    if let Ok(dir) = env::var("SLIMT_SOURCE_DIR") {
-        assert!(
-            PathBuf::from(&dir).join("CMakeLists.txt").exists(),
-            "SLIMT_SOURCE_DIR={dir} does not contain a slimt CMakeLists.txt",
-        );
-    }
 
     // Default to clang on x86 hosts: ~10 % faster than the system gcc on the
     // moby-dick benchmark, and clang's LLVM bitcode lines up with rust-lld so
@@ -69,15 +44,7 @@ fn main() {
     let mut config = cmake::Config::new("bindings");
     config
         .define("CMAKE_BUILD_TYPE", "Release")
-        .define("SLIMT_SOURCE_DIR", slimt_dir.to_str().unwrap())
-        .define("WITH_TESTS", "OFF")
-        .define("BUILD_SHARED", "OFF")
-        .define("BUILD_STATIC", "ON")
-        .define("BUILD_PYTHON", "OFF")
-        .define("BUILD_JNI", "OFF")
-        .define("USE_BUILTIN_SENTENCEPIECE", "ON")
-        .define("SPM_ENABLE_SHARED", "OFF")
-        .define("SPM_ENABLE_TCMALLOC", "OFF");
+        .define("RUY_SOURCE_DIR", ruy_source_dir().to_str().unwrap());
 
     // C++ LTO. On by default when the C++ compiler is clang (LLVM bitcode
     // matches rust-lld natively, ~8 % perf win on the moby-dick bench).
@@ -100,37 +67,7 @@ fn main() {
         config.define("SLIMT_PROFILE_BUILD", "ON");
     }
 
-    // -ffp-contract=off for cross-architecture determinism. With =fast the
-    // compiler fuses a*b+c into a single rounded FMA wherever the target has
-    // one: the x86-64-v2 baseline has no FMA so it can't fuse, but ARM always
-    // can, so the same source rounds differently per arch. Over a long segment
-    // that divergence accumulates until f32->int8 quantization tips to a
-    // different integer, flipping a low-confidence token into garbage on ARM
-    // only. =off makes both arches round identically (the int8 GEMM is already
-    // exact, so this is the sole cross-arch FMA source).
-    //
-    // finite-math-only breaks on ARM; produces nonsensical output
-    // No -ffast-math: its non-IEEE shortcuts (approximate vectorized exp in
-    // softmax/sigmoid, reciprocal-approximated division, denormal flush,
-    // reassociation) accumulate to ~1% divergence from marian's IEEE math over
-    // the deep encoder/decoder and the autoregressive decode, which flips
-    // cross-attention alignment argmaxes (the off-by-one cascade) and even some
-    // token choices. marian deliberately uses strict IEEE here.
-    config.cxxflag("-ffp-contract=off");
     config.cxxflag("-Wno-unused-command-line-argument");
-    config.cxxflag("-Wno-nan-infinity-disabled");
-    if is_x86 {
-        let baseline = if target_arch == "x86_64" {
-            "x86-64-v2"
-        } else {
-            "i686"
-        };
-        config.define("SLIMT_X86_BASELINE", baseline);
-    } else if target_arch == "aarch64" {
-        // Enable slimt's NEON vext path (vectorized softmax/exp, add, sub).
-        // NEON is mandatory on aarch64, so this is always safe here.
-        config.define("USE_NEON", "ON");
-    }
 
     // For Android, set in the calling environment:
     //   CMAKE_TOOLCHAIN_FILE=<ndk>/build/cmake/android.toolchain.cmake
@@ -160,35 +97,19 @@ fn main() {
     let build_dir = dst.join("build");
 
     println!("cargo:rustc-link-search=native={}", build_dir.display());
-    println!(
-        "cargo:rustc-link-search=native={}/slimt/slimt",
-        build_dir.display()
-    );
-    println!(
-        "cargo:rustc-link-search=native={}/slimt/3rd-party/sentencepiece/src",
-        build_dir.display()
-    );
-    println!(
-        "cargo:rustc-link-search=native={}/slimt/3rd-party/ruy/ruy",
-        build_dir.display()
-    );
-    println!(
-        "cargo:rustc-link-search=native={}/slimt/3rd-party/ruy/ruy/profiler",
-        build_dir.display()
-    );
-    println!(
-        "cargo:rustc-link-search=native={}/slimt/3rd-party/ruy/third_party/cpuinfo",
-        build_dir.display()
-    );
-    println!(
-        "cargo:rustc-link-search=native={}/slimt/3rd-party/ruy/third_party/cpuinfo/deps/clog",
-        build_dir.display()
-    );
-    println!("cargo:rustc-link-search=native={}/lib", build_dir.display());
+    for dir in [
+        "ruy/ruy",
+        "ruy/ruy/profiler",
+        "ruy/third_party/cpuinfo",
+        "ruy/third_party/cpuinfo/deps/clog",
+    ] {
+        println!(
+            "cargo:rustc-link-search=native={}/{dir}",
+            build_dir.display()
+        );
+    }
 
-    println!("cargo:rustc-link-lib=static=slimt_wrapper");
-    println!("cargo:rustc-link-lib=static=slimt");
-    println!("cargo:rustc-link-lib=static=sentencepiece");
+    println!("cargo:rustc-link-lib=static=ruy_shim");
 
     for lib in [
         "ruy_ctx",

@@ -18,7 +18,7 @@ set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
 # Optional C++ link-time optimization. Off by default to match bergamot, but
 # turn-on-able for benchmarking or production builds where the longer link
 # time is acceptable. Honors CMP0069 NEW so it propagates to all targets
-# created after this point (slimt, ruy, sentencepiece, our wrapper).
+# created after this point (ruy, our shim).
 if(SLIMT_ENABLE_LTO)
   include(CheckIPOSupported)
   check_ipo_supported(RESULT _slimt_ipo_supported OUTPUT _slimt_ipo_msg)
@@ -44,16 +44,6 @@ if(MSVC)
   set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} /FIintrin.h")
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /FIintrin.h")
 endif()
-
-# slimt build options - ruy is the only backend.
-set(WITH_TESTS OFF CACHE BOOL "" FORCE)
-set(BUILD_SHARED OFF CACHE BOOL "" FORCE)
-set(BUILD_STATIC ON CACHE BOOL "" FORCE)
-set(BUILD_PYTHON OFF CACHE BOOL "" FORCE)
-set(BUILD_JNI OFF CACHE BOOL "" FORCE)
-set(USE_BUILTIN_SENTENCEPIECE ON CACHE BOOL "" FORCE)
-set(SPM_ENABLE_SHARED OFF CACHE BOOL "" FORCE)
-set(SPM_ENABLE_TCMALLOC OFF CACHE BOOL "" FORCE)
 
 # Size / reproducibility / perf flags ported from bergamot-sys's CMakeLists so
 # the resulting .a behaves the same way ours used to:
@@ -83,38 +73,14 @@ else()
   set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,--gc-sections -Wl,--strip-all")
 endif()
 
-# Pin the x86 baseline ISA to x86-64-v2 (SSE4.2-era) like bergamot's
-# BUILD_ARCH did. Keeps generated kernels reproducible across hosts and
-# avoids accidentally baking AVX-only instructions into Android-shippable
-# binaries. ARM doesn't get a counterpart — slimt's ruy backend does runtime
-# CPU detection.
-# Under clang-cl, `-march=` silently overrides a later `/arch:AVX2`, so setting
-# the baseline globally would strip AVX2/AVX512 from ruy's per-target kernel
-# translation units. ruy then reports no built SIMD path and dispatches to its
-# kStandardCpp reference kernel — ~75x slower, with no diagnostic. Apply the
-# baseline to slimt's own targets only and leave ruy's dispatch alone.
-if(SLIMT_X86_BASELINE AND NOT MSVC)
-  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -march=${SLIMT_X86_BASELINE}")
-  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -march=${SLIMT_X86_BASELINE}")
-endif()
+# No -march here: under clang-cl, `-march=` silently overrides a later
+# `/arch:AVX2`, so setting a baseline globally would strip AVX2/AVX512 from
+# ruy's per-target kernel translation units. ruy then reports no built SIMD path
+# and dispatches to its kStandardCpp reference kernel, ~75x slower, with no
+# diagnostic.
+add_subdirectory(${RUY_SOURCE_DIR} ruy EXCLUDE_FROM_ALL)
 
-# slimt's CMakeLists references CMAKE_SOURCE_DIR for include paths, which
-# resolves to the top-level project (this directory) when consumed via
-# add_subdirectory from cargo. Add the include path globally so slimt's own
-# sources can locate "slimt/*.hh" headers regardless.
-include_directories(${SLIMT_SOURCE_DIR} ${CMAKE_BINARY_DIR}/slimt)
+add_library(ruy_shim STATIC ruy_shim.cpp)
+target_link_libraries(ruy_shim PRIVATE ruy)
 
-add_subdirectory(${SLIMT_SOURCE_DIR} slimt EXCLUDE_FROM_ALL)
-
-if(SLIMT_X86_BASELINE AND MSVC)
-  target_compile_options(slimt-static PRIVATE -march=${SLIMT_X86_BASELINE})
-endif()
-
-add_library(slimt_wrapper STATIC slimt_wrapper.cpp)
-target_link_libraries(slimt_wrapper PRIVATE slimt-static)
-target_include_directories(slimt_wrapper PRIVATE ${SLIMT_SOURCE_DIR})
-if(SLIMT_X86_BASELINE AND MSVC)
-  target_compile_options(slimt_wrapper PRIVATE -march=${SLIMT_X86_BASELINE})
-endif()
-
-install(TARGETS slimt_wrapper ARCHIVE DESTINATION lib)
+install(TARGETS ruy_shim ARCHIVE DESTINATION lib)
