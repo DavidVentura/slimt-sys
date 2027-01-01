@@ -118,7 +118,7 @@ const CASES: &[Case] = &[
     Case {
         pair: "enes",
         input: "CHAPTER 102. A Bower in the Arsacides.",
-        expected: "CAPÍTULO 102. Un Intenso en los Arsacidas.",
+        expected: "CAPÍTULO 102. Un Bower en los Arsacides.",
     },
     // en→es: shortlist-coverage table. Each case represents an input class
     // that once starved the shortlist into fluent garbage (ALLCAPS headers,
