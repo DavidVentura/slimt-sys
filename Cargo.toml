@@ -2,10 +2,11 @@
 name = "slimt-sys"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.98"
 license = "MIT"
 
 [dependencies]
+arm-simd = { path = "../arm-simd" }
 fearless_simd = "1.4"
 memmap2 = "0.9"
 

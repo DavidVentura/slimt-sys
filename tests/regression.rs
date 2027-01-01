@@ -402,7 +402,9 @@ fn load_pair(base: &Path, pair: &str) -> Option<TranslationModel> {
         TranslationModel::with_arch_and_target_vocab(
             &model_path,
             &src_vocab,
-            &lex_path,
+            // Applications decode the targets of these pairs over the whole
+            // vocabulary: a lexical shortlist holds no pieces for idioms.
+            Path::new(""),
             None,
             ModelArch::default(),
             Some(&tgt_vocab),

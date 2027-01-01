@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "arm-simd"
+version = "0.1.0"
+dependencies = [
+ "fearless_simd",
+ "libc",
+]
+
+[[package]]
 name = "fearless_simd"
 version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -27,6 +35,7 @@ dependencies = [
 name = "slimt-sys"
 version = "0.1.0"
 dependencies = [
+ "arm-simd",
  "fearless_simd",
  "memmap2",
 ]

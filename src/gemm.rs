@@ -257,6 +257,8 @@ mod aarch64 {
     use std::arch::asm;
     use std::array::from_fn;
 
+    use arm_simd::aarch64::{prefetch_read, runs_in_order};
+
     use super::{Accumulate, INPUT_BLOCK, PREFETCH, multiply, tile_row};
 
     pub struct Neon;
@@ -279,13 +281,7 @@ mod aarch64 {
 
         #[inline(always)]
         fn prefetch(address: *const i8) {
-            unsafe {
-                asm!(
-                    "prfm pldl1keep, [{}]",
-                    in(reg) address,
-                    options(readonly, nostack, preserves_flags),
-                );
-            }
+            prefetch_read(address);
         }
 
         #[inline(always)]
@@ -331,18 +327,8 @@ mod aarch64 {
         }
 
         #[inline(always)]
-        unsafe fn dot(mut sums: int32x4_t, input: int8x16_t, weights: int8x16_t) -> int32x4_t {
-            // The intrinsic for this instruction is not stable.
-            unsafe {
-                asm!(
-                    "sdot {sums:v}.4s, {input:v}.16b, {weights:v}.16b",
-                    sums = inout(vreg) sums,
-                    input = in(vreg) input,
-                    weights = in(vreg) weights,
-                    options(pure, nomem, nostack, preserves_flags),
-                );
-            }
-            sums
+        unsafe fn dot(sums: int32x4_t, input: int8x16_t, weights: int8x16_t) -> int32x4_t {
+            unsafe { vdotq_s32(sums, input, weights) }
         }
 
         #[inline(always)]
@@ -382,27 +368,6 @@ mod aarch64 {
                 multiply_out_of_order(input, columns, width, out);
             }
         }
-    }
-
-    #[cfg(any(target_os = "android", target_os = "linux"))]
-    fn runs_in_order() -> bool {
-        const HWCAP_CPUID: std::ffi::c_ulong = 1 << 11;
-        const ARM: u64 = 0x41;
-        const CORTEX_A55: u64 = 0xD05;
-        const CORTEX_A510: u64 = 0xD46;
-        const CORTEX_A520: u64 = 0xD80;
-        if super::hardware_capabilities() & HWCAP_CPUID == 0 {
-            return false;
-        }
-        let id: u64;
-        unsafe { asm!("mrs {}, midr_el1", out(reg) id, options(nomem, nostack, preserves_flags)) };
-        let (implementer, part) = (id >> 24 & 0xFF, id >> 4 & 0xFFF);
-        implementer == ARM && matches!(part, CORTEX_A55 | CORTEX_A510 | CORTEX_A520)
-    }
-
-    #[cfg(not(any(target_os = "android", target_os = "linux")))]
-    fn runs_in_order() -> bool {
-        false
     }
 
     const GROUP: usize = 8;
@@ -873,19 +838,6 @@ mod x86_64 {
     }
 }
 
-#[cfg(all(
-    any(target_arch = "arm", target_arch = "aarch64"),
-    any(target_os = "android", target_os = "linux")
-))]
-fn hardware_capabilities() -> std::ffi::c_ulong {
-    use std::ffi::c_ulong;
-    const AT_HWCAP: c_ulong = 16;
-    unsafe extern "C" {
-        safe fn getauxval(kind: c_ulong) -> c_ulong;
-    }
-    getauxval(AT_HWCAP)
-}
-
 // Written as a whole function because Rust has no stable NEON for 32-bit ARM:
 // neither the intrinsics nor the register class for inline assembly.
 #[cfg(all(target_arch = "arm", any(target_os = "android", target_os = "linux")))]
@@ -987,11 +939,6 @@ mod arm {
         );
     }
 
-    pub fn has_neon() -> bool {
-        const HWCAP_NEON: std::ffi::c_ulong = 1 << 12;
-        super::hardware_capabilities() & HWCAP_NEON != 0
-    }
-
     pub struct Neon;
 
     impl Kernel for Neon {
@@ -1043,7 +990,7 @@ fn supported() -> Vec<Multiply> {
         supported.push(x86_64::multiply_avx2);
     }
     #[cfg(all(target_arch = "arm", any(target_os = "android", target_os = "linux")))]
-    if arm::has_neon() {
+    if arm_simd::arm::Neon::detect().is_some() {
         supported.push(multiply::<arm::Neon>);
     }
     supported.push(multiply::<Portable>);
