@@ -1,4 +1,4 @@
-use crate::gemm::{Gemm, Order, Weights};
+use crate::gemm::{Gemm, Weights};
 use crate::model_file::{ModelError, ModelFile};
 use crate::ops::Ops;
 use crate::spm::TokenId;
@@ -24,7 +24,7 @@ impl Scratch {
     pub fn new() -> Self {
         Self {
             ops: Ops::detect(),
-            gemm: Gemm::new(),
+            gemm: Gemm::detect(),
             input: Vec::new(),
             sums: Vec::new(),
             queries: Vec::new(),
@@ -163,7 +163,7 @@ impl Projection {
                 heads: 1,
             },
             scratch.ops,
-            &mut scratch.gemm,
+            scratch.gemm,
             &mut scratch.input,
             &mut scratch.sums,
             [out],
@@ -184,7 +184,7 @@ fn project<const N: usize, L: Iterator<Item = usize> + Clone>(
     x: &[f32],
     layout: Layout<L>,
     ops: Ops,
-    gemm: &mut Gemm,
+    gemm: Gemm,
     input: &mut Vec<i8>,
     sums: &mut Vec<i32>,
     outputs: [&mut Vec<f32>; N],
@@ -196,7 +196,7 @@ fn project<const N: usize, L: Iterator<Item = usize> + Clone>(
         let total_cols = projection.cols();
         ops.quantize(x, projection.input_scale, sized(input, x.len()));
         let sums = sized(sums, rows * total_cols);
-        gemm.multiply_i8(input, &projection.weights, sums);
+        gemm.multiply(input, &projection.weights, sums);
 
         let mut offset = 0;
         for segment in &projection.segments {
@@ -280,7 +280,7 @@ impl FeedForward {
         let rows = x.len() / self.expand.weights.width();
         let (inner, dim) = (self.expand.cols(), self.contract.cols());
         ops.quantize(x, self.expand.input_scale, sized(input, x.len()));
-        gemm.multiply_i8(input, &self.expand.weights, sized(sums, rows * inner));
+        gemm.multiply(input, &self.expand.weights, sized(sums, rows * inner));
         let hidden = sized(input, rows * inner);
         for (sums, hidden) in sums.chunks_exact(inner).zip(hidden.chunks_exact_mut(inner)) {
             ops.requantize_relu(
@@ -291,7 +291,7 @@ impl FeedForward {
                 hidden,
             );
         }
-        gemm.multiply_i8(input, &self.contract.weights, sized(sums, rows * dim));
+        gemm.multiply(input, &self.contract.weights, sized(sums, rows * dim));
         let rows = sized(projected, rows * dim).chunks_exact_mut(dim);
         for (sums, out) in sums.chunks_exact(dim).zip(rows) {
             ops.dequantize(
@@ -339,7 +339,6 @@ impl AttentionOutput {
         &self,
         sentence: &HeadInputs<'_>,
         ops: Ops,
-        gemm: &mut Gemm,
         scores: &mut Vec<f32>,
         head_out: &mut Vec<f32>,
         out: &mut [f32],
@@ -360,22 +359,12 @@ impl AttentionOutput {
             let keys = &sentence.keys[of_head(sentence.keys, key_len)];
             let values = &sentence.values[of_head(sentence.values, key_len)];
             let scores = &mut scores[head * query_len * key_len..][..query_len * key_len];
-            // A matrix multiply would spend more on packing its operands than
-            // on the single row that decoding asks for.
-            if query_len == 1 {
-                ops.dot_rows(queries, keys, scores);
-            } else {
-                gemm.multiply_f32(queries, keys, Order::ColMajor, head_dim, scores);
-            }
+            ops.dot_products(queries, keys, head_dim, scores);
             ops.scale(scores, scale);
             for row in scores.chunks_exact_mut(key_len) {
                 ops.softmax(row);
             }
-            if query_len == 1 {
-                ops.weighted_sum(scores, values, head_out);
-            } else {
-                gemm.multiply_f32(scores, values, Order::RowMajor, key_len, head_out);
-            }
+            ops.weighted_sums(scores, values, head_dim, head_out);
             for (t, row) in head_out.chunks_exact(head_dim).enumerate() {
                 out[t * dim + head * head_dim..][..head_dim].copy_from_slice(row);
             }
@@ -451,7 +440,7 @@ impl EncoderLayer {
                 heads: self.attention.heads,
             },
             scratch.ops,
-            &mut scratch.gemm,
+            scratch.gemm,
             &mut scratch.input,
             &mut scratch.sums,
             [&mut scratch.queries, &mut scratch.keys, &mut scratch.values],
@@ -467,7 +456,6 @@ impl EncoderLayer {
                     values: &scratch.values[rows.clone()],
                 },
                 scratch.ops,
-                &mut scratch.gemm,
                 &mut scratch.scores,
                 &mut scratch.heads,
                 &mut sized(&mut attended, x.len())[rows],
@@ -545,7 +533,7 @@ impl DecoderLayer {
                 heads: self.attention.heads,
             },
             scratch.ops,
-            &mut scratch.gemm,
+            scratch.gemm,
             &mut scratch.input,
             &mut scratch.sums,
             [&mut scratch.keys, &mut scratch.values],
@@ -583,7 +571,7 @@ impl DecoderLayer {
                 heads: 1,
             },
             ops,
-            &mut scratch.gemm,
+            scratch.gemm,
             &mut scratch.input,
             &mut scratch.sums,
             [&mut scratch.keys, &mut scratch.values],
@@ -610,7 +598,6 @@ impl DecoderLayer {
                         values: &memory.values,
                     },
                     ops,
-                    &mut scratch.gemm,
                     &mut scratch.scores,
                     &mut scratch.heads,
                     out,

@@ -173,35 +173,66 @@ fn exp_sum(x: &[f32], max: f32) -> f32 {
     sum_of(x, |x| exp(x - max))
 }
 
+/// Takes `N` rows at a time, to keep the additions of each from waiting on one
+/// another.
 #[inline(always)]
-fn dot(a: &[f32], b: &[f32]) -> f32 {
-    let (a_chunks, a_tail) = a.as_chunks::<LANES>();
-    let (b_chunks, b_tail) = b.as_chunks::<LANES>();
-    let mut lanes = [0.0; LANES];
-    for (a, b) in a_chunks.iter().zip(b_chunks) {
-        for ((lane, &a), &b) in lanes.iter_mut().zip(a).zip(b) {
-            *lane += a * b;
+fn dots<const N: usize>(x: &[f32], rows: &[f32]) -> [f32; N] {
+    let depth = x.len();
+    let (x_chunks, x_tail) = x.as_chunks::<LANES>();
+    let whole = depth - x_tail.len();
+    let rows: [&[f32]; N] = std::array::from_fn(|n| &rows[n * depth..(n + 1) * depth]);
+    let chunks: [&[[f32; LANES]]; N] =
+        std::array::from_fn(|n| &rows[n].as_chunks().0[..x_chunks.len()]);
+    let mut lanes = [[0.0; LANES]; N];
+    for (i, x) in x_chunks.iter().enumerate() {
+        for (lanes, chunks) in lanes.iter_mut().zip(&chunks) {
+            for ((lane, &x), &y) in lanes.iter_mut().zip(x).zip(&chunks[i]) {
+                *lane += x * y;
+            }
         }
     }
-    for ((lane, &a), &b) in lanes.iter_mut().zip(a_tail).zip(b_tail) {
-        *lane += a * b;
-    }
-    lanes.iter().sum()
+    std::array::from_fn(|n| {
+        for ((lane, &x), &y) in lanes[n].iter_mut().zip(x_tail).zip(&rows[n][whole..]) {
+            *lane += x * y;
+        }
+        lanes[n].iter().sum()
+    })
 }
 
 #[inline(always)]
-fn dot_rows(x: &[f32], rows: &[f32], out: &mut [f32]) {
-    for (out, row) in out.iter_mut().zip(rows.chunks_exact(x.len())) {
-        *out = dot(x, row);
+fn dot_products(a: &[f32], b: &[f32], depth: usize, out: &mut [f32]) {
+    let cols = b.len() / depth;
+    for (a, out) in a.chunks_exact(depth).zip(out.chunks_exact_mut(cols)) {
+        let (fours, rest) = out.as_chunks_mut::<4>();
+        let (b_fours, b_rest) = b.split_at(fours.len() * 4 * depth);
+        for (out, b) in fours.iter_mut().zip(b_fours.chunks_exact(4 * depth)) {
+            *out = dots::<4>(a, b);
+        }
+        for (out, b) in rest.iter_mut().zip(b_rest.chunks_exact(depth)) {
+            [*out] = dots::<1>(a, b);
+        }
     }
 }
 
 #[inline(always)]
-fn weighted_sum(weights: &[f32], rows: &[f32], out: &mut [f32]) {
-    out.fill(0.0);
-    for (&weight, row) in weights.iter().zip(rows.chunks_exact(out.len())) {
-        for (out, &x) in out.iter_mut().zip(row) {
-            *out += weight * x;
+fn weighted_sums(weights: &[f32], rows: &[f32], width: usize, out: &mut [f32]) {
+    let count = rows.len() / width;
+    for (weights, out) in weights.chunks_exact(count).zip(out.chunks_exact_mut(width)) {
+        out.fill(0.0);
+        let (fours, rest) = weights.as_chunks::<4>();
+        let (row_fours, row_rest) = rows.split_at(fours.len() * 4 * width);
+        for (w, rows) in fours.iter().zip(row_fours.chunks_exact(4 * width)) {
+            let (a, rows) = rows.split_at(width);
+            let (b, rows) = rows.split_at(width);
+            let (c, d) = rows.split_at(width);
+            for ((((out, &a), &b), &c), &d) in out.iter_mut().zip(a).zip(b).zip(c).zip(d) {
+                *out += (w[0] * a + w[1] * b) + (w[2] * c + w[3] * d);
+            }
+        }
+        for (&w, row) in rest.iter().zip(row_rest.chunks_exact(width)) {
+            for (out, &x) in out.iter_mut().zip(row) {
+                *out += w * x;
+            }
         }
     }
 }
@@ -272,14 +303,22 @@ impl Ops {
         dispatch!(self.level, _simd => relu(x, out));
     }
 
-    /// The dot product of `x` with each row of `rows`.
-    pub fn dot_rows(self, x: &[f32], rows: &[f32], out: &mut [f32]) {
-        dispatch!(self.level, _simd => dot_rows(x, rows, out));
+    /// The dot product of each row of `a` with each row of `b`.
+    pub fn dot_products(self, a: &[f32], b: &[f32], depth: usize, out: &mut [f32]) {
+        assert_eq!(out.len(), (a.len() / depth) * (b.len() / depth));
+        if out.is_empty() {
+            return;
+        }
+        dispatch!(self.level, _simd => dot_products(a, b, depth, out));
     }
 
-    /// The sum of the rows of `rows`, each scaled by its weight.
-    pub fn weighted_sum(self, weights: &[f32], rows: &[f32], out: &mut [f32]) {
-        dispatch!(self.level, _simd => weighted_sum(weights, rows, out));
+    /// The matrix product of `weights` and `rows`, both stored by row.
+    pub fn weighted_sums(self, weights: &[f32], rows: &[f32], width: usize, out: &mut [f32]) {
+        assert_eq!(weights.len() * width * width, rows.len() * out.len());
+        if weights.is_empty() {
+            return;
+        }
+        dispatch!(self.level, _simd => weighted_sums(weights, rows, width, out));
     }
 
     /// The first index holding the largest value.
@@ -352,6 +391,38 @@ mod tests {
     }
 
     #[test]
+    fn matrix_products_match_their_definition() {
+        let (rows, depth, cols) = (3, 19, 6);
+        let (a, b) = (samples(rows * depth, 2.0), samples(cols * depth, 3.0));
+        let close = |got: f32, want: f32| assert!((got - want).abs() < 1e-4, "{got} {want}");
+
+        let mut out = vec![0.0; rows * cols];
+        Ops::detect().dot_products(&a, &b, depth, &mut out);
+        for (i, &got) in out.iter().enumerate() {
+            let (r, c) = (i / cols, i % cols);
+            close(
+                got,
+                (0..depth)
+                    .map(|k| a[r * depth + k] * b[c * depth + k])
+                    .sum(),
+            );
+        }
+
+        let weights = samples(rows * cols, 1.0);
+        let mut out = vec![0.0; rows * depth];
+        Ops::detect().weighted_sums(&weights, &b, depth, &mut out);
+        for (i, &got) in out.iter().enumerate() {
+            let (r, k) = (i / depth, i % depth);
+            close(
+                got,
+                (0..cols)
+                    .map(|c| weights[r * cols + c] * b[c * depth + k])
+                    .sum(),
+            );
+        }
+    }
+
+    #[test]
     fn vectorized_kernels_match_the_scalar_bits() {
         let ops = Ops::detect();
         for n in [1, 7, 8, 9, 31, 48, 384, 1001] {
@@ -381,16 +452,17 @@ mod tests {
             ops.quantize(&a, 20.0, &mut got);
             assert_eq!(want, got, "quantize {n}");
 
-            let rows = samples(5 * n, 3.0);
-            let (mut want, mut got) = ([0.0; 5], [0.0; 5]);
-            dot_rows(&a, &rows, &mut want);
-            ops.dot_rows(&a, &rows, &mut got);
-            assert_eq!(bits(&want), bits(&got), "dot rows {n}");
+            let (x, rows) = (samples(2 * n, 4.0), samples(7 * n, 3.0));
+            let (mut want, mut got) = ([0.0; 14], [0.0; 14]);
+            dot_products(&x, &rows, n, &mut want);
+            ops.dot_products(&x, &rows, n, &mut got);
+            assert_eq!(bits(&want), bits(&got), "dot products {n}");
 
-            let (mut want, mut got) = (vec![0.0; n], vec![0.0; n]);
-            weighted_sum(&a[..n.min(5)], &rows, &mut want);
-            ops.weighted_sum(&a[..n.min(5)], &rows, &mut got);
-            assert_eq!(bits(&want), bits(&got), "weighted sum {n}");
+            let weights = samples(14, 1.0);
+            let (mut want, mut got) = (vec![0.0; 2 * n], vec![0.0; 2 * n]);
+            weighted_sums(&weights, &rows, n, &mut want);
+            ops.weighted_sums(&weights, &rows, n, &mut got);
+            assert_eq!(bits(&want), bits(&got), "weighted sums {n}");
 
             assert_eq!(
                 exp_sum(&a, 9.0).to_bits(),

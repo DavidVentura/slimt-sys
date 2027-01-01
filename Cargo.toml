@@ -9,9 +9,6 @@ license = "MIT"
 fearless_simd = "1.4"
 memmap2 = "0.9"
 
-[build-dependencies]
-cmake = "0.1"
-
 [lib]
 name = "slimt_sys"
 path = "src/lib.rs"
